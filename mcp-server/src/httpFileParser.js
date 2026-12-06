@@ -10,6 +10,9 @@ const METADATA_REGEX = /^\s*(?:#|\/{2})\s*@([\w-]+)(?:\s+(.*?))?\s*$/;
 const FILE_VARIABLE_REGEX = /^\s*@([^\s=]+)\s*=\s*(.*?)\s*$/;
 const REQUEST_LINE_REGEX = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE|LOCK|UNLOCK|PROPFIND|PROPPATCH|COPY|MOVE|MKCOL|MKCALENDAR|ACL|SEARCH)\s+(.*)$/i;
 const HTTP_VERSION_SUFFIX_REGEX = /\s+HTTP\/.*$/i;
+// A block whose request line is just 'SQL' holds one SQL statement (sqlRunner.js).
+const SQL_LINE_REGEX = /^\s*SQL\s*$/;
+const EXPECT_REGEX = /^\s*(?:#|\/{2})\s*@expect\s+(.*?)\s*$/;
 
 function isEmptyLine(line) {
   return line.trim() === '';
@@ -75,12 +78,21 @@ function isFormUrlEncoded(contentTypeHeader) {
   return contentTypeHeader.split(';')[0].trim().toLowerCase() === 'application/x-www-form-urlencoded';
 }
 
+function isMultipartFormData(contentTypeHeader) {
+  if (!contentTypeHeader) return false;
+  return contentTypeHeader.split(';')[0].trim().toLowerCase() === 'multipart/form-data';
+}
+
 // Joins body lines the same way the REST Client extension does
 // (HttpRequestParser.parseBody): for form-urlencoded bodies, a line starting
 // with '&' is a continuation of the previous line (no newline inserted) so
 // long parameter lists can be wrapped across lines; everything else joins
-// lines with '\n' as usual.
+// lines with '\n' as usual. A multipart/form-data body joins lines with
+// '\r\n' and ends with one, as RFC 7578 requires and the extension sends it.
 function joinBodyLines(bodyLines, contentTypeHeader) {
+  if (isMultipartFormData(contentTypeHeader)) {
+    return bodyLines.join('\r\n') + '\r\n';
+  }
   if (!isFormUrlEncoded(contentTypeHeader)) {
     return bodyLines.join('\n');
   }
@@ -99,6 +111,10 @@ function buildRequest(rawLines) {
 
   const lines = rawLines.slice(start, end + 1);
   const requestLineText = lines[0];
+  if (SQL_LINE_REGEX.test(requestLineText)) {
+    const sql = lines.slice(1).join('\n').trim();
+    return sql ? { method: 'SQL', url: 'SQL', headers: [], body: sql } : null;
+  }
   const { method, url } = parseRequestLine(requestLineText);
   if (!url) return null;
 
@@ -114,7 +130,13 @@ function buildRequest(rawLines) {
   const headers = parseHeaders(headerLines);
   const contentTypeHeader = headers.find(([name]) => name.toLowerCase() === 'content-type')?.[1];
   const bodyLines = lines.slice(i);
-  let body = bodyLines.length > 0 ? joinBodyLines(bodyLines, contentTypeHeader).replace(/\n+$/, '') : undefined;
+  let body;
+  if (bodyLines.length > 0) {
+    // Trailing blank lines are dropped; a multipart body keeps its final CRLF.
+    while (bodyLines.length > 0 && isEmptyLine(bodyLines[bodyLines.length - 1])) bodyLines.pop();
+    const joined = joinBodyLines(bodyLines, contentTypeHeader);
+    body = isMultipartFormData(contentTypeHeader) ? joined : joined.replace(/\n+$/, '');
+  }
 
   return {
     method,
@@ -179,6 +201,7 @@ export function parseHttpFile(text) {
       body: request.body,
       line: block.startLine + 1,
       note: metadata.note,
+      expects: block.lines.map(l => EXPECT_REGEX.exec(l)).filter(Boolean).map(m => m[1]),
     });
   }
 

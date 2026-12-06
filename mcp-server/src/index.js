@@ -11,6 +11,9 @@ import { logTransportSelection } from './telemetry.js';
 import { selectTransport } from './transportPolicy.js';
 import { resolveFileVariables, substituteVariables } from './variableSubstitution.js';
 import { sendRequest } from './sender.js';
+import { bindSqlVariables, checkDatabaseUrl, resolveDatabaseUrl, runSql } from './sqlRunner.js';
+import { evaluateExpectations } from './expectations.js';
+import { logExchange } from './requestLog.js';
 
 const WORKSPACE_ROOT = process.env.REST_CLIENT_MCP_WORKSPACE_ROOT || process.cwd();
 
@@ -66,6 +69,12 @@ function resolveRequest(request, context) {
   // that point - not once up front, when no request has run yet.
   const fileVariables = resolveFileVariables(context.rawFileVariables ?? {}, context);
   context = { ...context, fileVariables };
+  if (request.method === 'SQL') {
+    // Variables become bind parameters, never SQL text (sqlRunner.js).
+    const { text, values, warnings } = bindSqlVariables(request.body, context);
+    const { result: databaseUrlVariable } = substituteVariables('{{databaseUrl}}', context);
+    return { resolved: { method: 'SQL', url: 'SQL', headers: [], body: text, values, databaseUrlVariable }, warnings, context };
+  }
   const { result: url, warnings: urlWarnings } = substituteVariables(request.url, context);
   const headers = [];
   const warnings = [...urlWarnings];
@@ -80,15 +89,45 @@ function resolveRequest(request, context) {
     body = result;
     warnings.push(...bodyWarnings);
   }
-  return { resolved: { method: request.method, url, headers, body }, warnings };
+  return { resolved: { method: request.method, url, headers, body }, warnings, context };
+}
+
+// Sends an HTTP request, or runs a SQL block against the database.
+async function execute(resolved, { timeoutMs, cookieJar, useCookieJar }) {
+  if (resolved.method !== 'SQL') return sendRequest(resolved, { timeoutMs, cookieJar, useCookieJar });
+  const request = { method: 'SQL', url: 'SQL', headers: [], body: resolved.body };
+  if (resolved.body === undefined) {
+    return { ok: false, error: 'SQL block not run: a {{variable}} in it has no value (see warnings).', durationMs: 0, request };
+  }
+  const db = resolveDatabaseUrl({ variableValue: resolved.databaseUrlVariable, workspaceRoot: WORKSPACE_ROOT });
+  if (!db) {
+    return { ok: false, error: 'No database for SQL blocks: set @databaseUrl, REST_CLIENT_MCP_DATABASE_URL, or DATABASE_URL in the workspace .env.', durationMs: 0, request };
+  }
+  const refused = checkDatabaseUrl(db.url);
+  if (refused) return { ok: false, error: refused, durationMs: 0, request };
+  return runSql({ text: resolved.body, values: resolved.values }, { databaseUrl: db.url, timeoutMs });
+}
+
+// Adds the block's '# @expect' results to its summary; any failure makes it not ok.
+function applyExpectations(summary, request, sendResult, context) {
+  if (!request.expects || request.expects.length === 0) return summary;
+  const lines = request.expects.map(line => substituteVariables(line, context).result);
+  const expectations = sendResult.ok
+    ? evaluateExpectations(lines, sendResult.body)
+    : lines.map(expect => ({ expect, actual: '(no response)', pass: false }));
+  const failed = expectations.filter(e => !e.pass).length;
+  return { ...summary, ok: summary.ok && failed === 0, expectations, ...(failed ? { failedExpectations: failed } : {}) };
 }
 
 function summarizeResult(name, request, sendResult, warnings) {
   const base = {
     name: name ?? null,
     method: request.method,
-    url: request.url,
+    url: request.method === 'SQL' ? request.body.split('\n')[0] : request.url,
   };
+  if (request.method === 'SQL' && sendResult.request) {
+    base.sql = sendResult.request.body;
+  }
   if (warnings.length > 0) base.warnings = warnings;
 
   if (sendResult.cookies) base.cookies = sendResult.cookies;
@@ -162,15 +201,16 @@ server.registerTool(
     const [request] = selectRequests(requests, { name, index });
     const context = buildVariableContext(text, { environment, variables, httpFileDir: path.dirname(absolutePath) });
     const chainedResults = useRequestCache ? requestCache.toObject() : {};
-    const { resolved, warnings } = resolveRequest(request, { ...context, chainedResults });
-    const sendResult = await sendRequest(resolved, { timeoutMs, cookieJar, useCookieJar });
+    const { resolved, warnings, context: resolvedContext } = resolveRequest(request, { ...context, chainedResults });
+    const sendResult = await execute(resolved, { timeoutMs, cookieJar, useCookieJar });
     if (request.name && useRequestCache) {
       requestCache.set(request.name, {
         request: resolved,
         response: sendResult.ok ? { status: sendResult.status, headers: sendResult.headers, body: sendResult.body } : undefined,
       });
     }
-    const summary = summarizeResult(request.name, request, sendResult, warnings);
+    const summary = applyExpectations(summarizeResult(request.name, request, sendResult, warnings), request, sendResult, resolvedContext);
+    logExchange({ tool: 'run_request', resolved, sendResult, summary });
     return { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }] };
   },
 );
@@ -179,7 +219,7 @@ server.registerTool(
   'run_file',
   {
     title: 'Run every request in an .http/.rest file',
-    description: 'Sends every request in a .http/.rest file, in order. Requests can reference earlier named requests via {{name.response.body.$.path}} / {{name.response.headers.X}}, the same chaining syntax the REST Client extension supports.',
+    description: "Sends every request in a .http/.rest file, in order. Requests can reference earlier named requests via {{name.response.body.$.path}} / {{name.response.headers.X}}, the same chaining syntax the REST Client extension supports. A block whose request line is 'SQL' runs one PostgreSQL statement (local database only; {{variables}} become bind parameters) and returns its rows as a JSON array body. '# @expect <jsonpath> <op> <value>' lines assert on a block's JSON body; a failed one makes the block not ok.",
     inputSchema: {
       filePath: z.string().describe('Path to the .http/.rest file, absolute or relative to the workspace root.'),
       environment: z.string().optional().describe("Name of the environment defined in .vscode/settings.json under 'rest-client.environmentVariables' to resolve {{variables}} against."),
@@ -199,8 +239,8 @@ server.registerTool(
     const results = [];
 
     for (const request of requests) {
-      const { resolved, warnings } = resolveRequest(request, { ...context, chainedResults });
-      const sendResult = await sendRequest(resolved, { timeoutMs, cookieJar, useCookieJar });
+      const { resolved, warnings, context: resolvedContext } = resolveRequest(request, { ...context, chainedResults });
+      const sendResult = await execute(resolved, { timeoutMs, cookieJar, useCookieJar });
       if (request.name) {
         const entry = {
           request: resolved,
@@ -209,7 +249,8 @@ server.registerTool(
         chainedResults[request.name] = entry;
         if (useRequestCache) requestCache.set(request.name, entry);
       }
-      const summary = summarizeResult(request.name, request, sendResult, warnings);
+      const summary = applyExpectations(summarizeResult(request.name, request, sendResult, warnings), request, sendResult, resolvedContext);
+      logExchange({ tool: 'run_file', resolved, sendResult, summary });
       results.push(summary);
       if (!summary.ok && stopOnError) break;
     }

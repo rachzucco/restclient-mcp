@@ -93,6 +93,26 @@ resolvable in a later, separate one - not just within a single `run_file` run:
 - The cache is in-memory only: it resets on server restart and isn't shared
   across processes.
 
+## Logging
+
+Every request and SQL block the server runs can be logged as one JSON object
+per line. Logging is off by default.
+
+| Variable | Effect |
+|---|---|
+| `REST_CLIENT_MCP_LOG=summary` | One line per block: name, method, URL (or the first line of the SQL), status, duration, ok, failed expectations, error. |
+| `REST_CLIENT_MCP_LOG=verbose` | Also the request (headers, body; for SQL the statement and its bind values) and the response (headers and body; for SQL the rows), warnings and expectation results. |
+| `REST_CLIENT_MCP_LOG_FILE=<path>` | Append the lines to this file instead of stderr. |
+| `REST_CLIENT_MCP_LOG_MAX_BODY=<n>` | Characters kept of each body (default 20000). |
+
+The log never goes to stdout, which carries the MCP protocol. Credentials are
+replaced with `[redacted]`: the `Authorization`, `Cookie`, `Set-Cookie`,
+`Proxy-Authorization` and `X-CSRF-Token` headers, and any JSON key that names a
+password, token, secret or API key. SQL bind values are logged as sent.
+
+In VS Code, set the variables in the server's `env` in `.vscode/mcp.json`;
+stderr lines appear in the server's output (MCP: List Servers, Show Output).
+
 ## Transport policy: MCP vs curl
 
 Agents (Claude Code, Copilot, etc.) working in this repo should default to these MCP

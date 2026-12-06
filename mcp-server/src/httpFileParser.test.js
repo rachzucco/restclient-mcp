@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import { parseHttpFile, extractFileVariables } from './httpFileParser.js';
 
 describe('parseHttpFile body handling', () => {
+  test('joins a multipart/form-data body with CRLF and ends it with one', () => {
+    const text = [
+      'POST http://example.com/upload',
+      'Content-Type: multipart/form-data; boundary=----B',
+      '',
+      '------B',
+      'Content-Disposition: form-data; name="broker"',
+      '',
+      'rbc',
+      '------B--',
+      '',
+      '',
+    ].join('\n');
+    const [request] = parseHttpFile(text);
+    assert.equal(request.body, '------B\r\nContent-Disposition: form-data; name="broker"\r\n\r\nrbc\r\n------B--\r\n');
+  });
+
   test('joins a multi-line application/x-www-form-urlencoded body without embedding newlines', () => {
     const text = [
       '# @name login',

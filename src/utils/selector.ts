@@ -3,6 +3,8 @@ import { Position, Range, TextDocument, TextEditor, window } from 'vscode';
 import * as Constants from '../common/constants';
 import { fromString as ParseReqMetaKey, RequestMetadata } from '../models/requestMetadata';
 import { SelectedRequest } from '../models/SelectedRequest';
+import { ExpectLineRegex } from './expectations';
+import { SqlRequestLineRegex } from './sqlClient';
 import { VariableProcessor } from './variableProcessor';
 
 export interface RequestRangeOptions {
@@ -71,13 +73,51 @@ export class Selector {
 
         selectedText = rawLines.slice(requestRange[0], requestRange[1] + 1).join(EOL);
 
+        const expects: string[] = [];
+        for (const line of lines) {
+            const matched = ExpectLineRegex.exec(line);
+            if (matched) {
+                expects.push(await VariableProcessor.processRawRequest(matched[1], promptVariables));
+            }
+        }
+
+        const requestLines = rawLines.slice(requestRange[0], requestRange[1] + 1);
+        if (SqlRequestLineRegex.test(requestLines[0])) {
+            return { ...await this.bindSql(requestLines.slice(1).join(EOL).trim(), promptVariables), metadatas, expects };
+        }
+
         // variables replacement
         selectedText = await VariableProcessor.processRawRequest(selectedText, promptVariables);
 
         return {
             text: selectedText,
-            metadatas: metadatas
+            metadatas: metadatas,
+            expects,
         };
+    }
+
+    // A SQL block's {{variables}} become bind parameters ($1, $2, ...), never
+    // SQL text, so a value can't change the statement.
+    private static async bindSql(sql: string, resolvedVariables: Map<string, string>) {
+        const values: string[] = [];
+        const unresolved: string[] = [];
+        let text = '';
+        let lastIndex = 0;
+        const regex = /\{{2}(.+?)\}{2}/g;
+        let match: RegExpExecArray | null;
+        while (match = regex.exec(sql)) {
+            text += sql.substring(lastIndex, match.index);
+            lastIndex = regex.lastIndex;
+            const value = await VariableProcessor.processRawRequest(match[0], resolvedVariables);
+            if (value === match[0]) {
+                unresolved.push(match[1].trim());
+            }
+            values.push(value);
+            text += `$${values.length}`;
+        }
+        text += sql.substring(lastIndex);
+        const databaseUrlVariable = await VariableProcessor.processRawRequest('{{databaseUrl}}', resolvedVariables);
+        return { text, sql: { values, unresolved, databaseUrlVariable } };
     }
 
     public static parseReqMetadatas(lines: string[]): Map<RequestMetadata, string | undefined> {

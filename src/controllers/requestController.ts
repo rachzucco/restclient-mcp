@@ -1,14 +1,18 @@
+import * as path from 'path';
 import { ExtensionContext, Range, TextDocument, Uri, ViewColumn, window, workspace } from 'vscode';
 import Logger from '../logger';
 import { ResponseHeaders } from '../models/base';
 import { IRestClientSettings, RequestSettings, RestClientSettings } from '../models/configurationSettings';
 import { HistoricalHttpRequest, HttpRequest } from '../models/httpRequest';
+import { HttpResponse } from '../models/httpResponse';
 import { RequestMetadata } from '../models/requestMetadata';
 import { RequestParserFactory } from '../models/requestParserFactory';
+import { evaluateExpectations } from '../utils/expectations';
 import { HttpClient } from '../utils/httpClient';
 import { RequestState, RequestStatusEntry } from '../utils/requestStatusBarEntry';
 import { RequestVariableCache } from "../utils/requestVariableCache";
 import { Selector } from '../utils/selector';
+import { checkDatabaseUrl, resolveDatabaseUrl, runSql } from '../utils/sqlClient';
 import { UserDataManager } from '../utils/userDataManager';
 import { getCurrentTextDocument } from '../utils/workspaceUtility';
 import { HttpResponseTextDocumentView } from '../views/httpResponseTextDocumentView';
@@ -93,10 +97,94 @@ export class RequestController {
         const requestSettings = new RequestSettings(metadatas);
         const settings: IRestClientSettings = new RestClientSettings(requestSettings);
 
+        if (selectedRequest.sql) {
+            await this.runSqlCore(selectedRequest.text, selectedRequest.sql, name, settings, document, selectedRequest.expects ?? []);
+            return;
+        }
+
         // parse http request
         const httpRequest = await RequestParserFactory.createRequestParser(text, settings).parseHttpRequest(name);
 
-        await this.runCore(httpRequest, settings, document);
+        await this.runCore(httpRequest, settings, document, selectedRequest.expects ?? []);
+    }
+
+    // Runs a SQL block and shows its rows as a JSON response (sqlClient.ts).
+    private async runSqlCore(
+        text: string,
+        sql: { values: string[]; unresolved: string[]; databaseUrlVariable?: string },
+        name: string | undefined,
+        settings: IRestClientSettings,
+        document: TextDocument,
+        expects: string[]) {
+        if (sql.unresolved.length > 0) {
+            window.showErrorMessage(`SQL block not run: no value for ${sql.unresolved.map(v => `{{${v}}}`).join(', ')}.`);
+            return;
+        }
+        const databaseUrl = resolveDatabaseUrl(sql.databaseUrlVariable, document.uri.scheme === 'file' ? path.dirname(document.uri.fsPath) : undefined);
+        if (!databaseUrl) {
+            window.showErrorMessage('No database for SQL blocks: set @databaseUrl, REST_CLIENT_MCP_DATABASE_URL, or DATABASE_URL in a .env at or above the .http file.');
+            return;
+        }
+        const refused = checkDatabaseUrl(databaseUrl);
+        if (refused) {
+            window.showErrorMessage(refused);
+            return;
+        }
+
+        this._requestStatusEntry.update({ state: RequestState.Pending });
+        const request = new HttpRequest('SQL', 'SQL', {}, text, text, name);
+        try {
+            const result = await runSql(text, sql.values, databaseUrl, settings.timeoutInMilliseconds);
+            const body = JSON.stringify(result.rows, null, 2);
+            const response = new HttpResponse(
+                200, `${result.command} ${result.rowCount}`, '1.1', { 'content-type': 'application/json' },
+                body, Buffer.byteLength(body), 0, Buffer.from(body), { total: result.durationMs }, request);
+            this._requestStatusEntry.update({ state: RequestState.Received, response });
+            if (name) {
+                RequestVariableCache.add(document, name, response);
+            }
+            this.render(response, settings);
+            this.reportExpectations(expects, response);
+        } catch (error) {
+            this._requestStatusEntry.update({ state: RequestState.Error });
+            Logger.error('SQL block failed:', error);
+            window.showErrorMessage(`SQL error: ${error?.message ?? error}`);
+        }
+    }
+
+    private render(response: HttpResponse, settings: IRestClientSettings) {
+        try {
+            const activeColumn = window.activeTextEditor!.viewColumn;
+            const previewColumn = settings.previewColumn === ViewColumn.Active
+                ? activeColumn
+                : ((activeColumn as number) + 1) as ViewColumn;
+            if (settings.previewResponseInUntitledDocument) {
+                this._textDocumentView.render(response, previewColumn);
+            } else if (previewColumn) {
+                this._webview.render(response, previewColumn);
+            }
+        } catch (reason) {
+            Logger.error('Unable to preview response:', reason);
+            window.showErrorMessage(reason);
+        }
+    }
+
+    // Shows the result of the block's `# @expect` lines, if it has any.
+    private reportExpectations(expects: string[], response: HttpResponse) {
+        if (expects.length === 0) {
+            return;
+        }
+        const results = evaluateExpectations(expects, response.body);
+        const failed = results.filter(r => !r.pass);
+        if (failed.length === 0) {
+            window.showInformationMessage(`All ${results.length} expectations passed.`);
+            return;
+        }
+        for (const r of results) {
+            Logger.info(`${r.pass ? 'pass' : 'FAIL'}  ${r.expect}${r.pass ? '' : `  (found ${JSON.stringify(r.actual)})`}`);
+        }
+        window.showErrorMessage(`${failed.length} of ${results.length} expectations failed: `
+            + failed.map(r => `${r.expect} (found ${JSON.stringify(r.actual)})`).join('; '));
     }
 
     // Returns the last cached response for a named request as plain data, so
@@ -156,7 +244,7 @@ export class RequestController {
         }
     }
 
-    private async runCore(httpRequest: HttpRequest, settings: IRestClientSettings, document?: TextDocument) {
+    private async runCore(httpRequest: HttpRequest, settings: IRestClientSettings, document?: TextDocument, expects: string[] = []) {
         // clear status bar
         this._requestStatusEntry.update({ state: RequestState.Pending });
 
@@ -180,20 +268,8 @@ export class RequestController {
                 RequestVariableCache.add(document, httpRequest.name, response);
             }
 
-            try {
-                const activeColumn = window.activeTextEditor!.viewColumn;
-                const previewColumn = settings.previewColumn === ViewColumn.Active
-                    ? activeColumn
-                    : ((activeColumn as number) + 1) as ViewColumn;
-                if (settings.previewResponseInUntitledDocument) {
-                    this._textDocumentView.render(response, previewColumn);
-                } else if (previewColumn) {
-                    this._webview.render(response, previewColumn);
-                }
-            } catch (reason) {
-                Logger.error('Unable to preview response:', reason);
-                window.showErrorMessage(reason);
-            }
+            this.render(response, settings);
+            this.reportExpectations(expects, response);
 
             // persist to history json file
             await UserDataManager.addToRequestHistory(HistoricalHttpRequest.convertFromHttpRequest(httpRequest));
