@@ -83,14 +83,17 @@ When the user asks to debug or fix an issue:
 
 ## Git Remote / PR Policy
 
-- This repo is a fork: `origin` is `johnwebbcole/vscode-restclient` (yours), `upstream` is
-  `Huachao/vscode-restclient` (the original project). `gh pr create` defaults to the fork
-  parent (`upstream`) as the base repo unless told otherwise - never rely on the default.
+- `origin` is `rachzucco/restclient-mcp` (`git@github.com:rachzucco/restclient-mcp.git`).
+  The code derives from `johnwebbcole/vscode-restclient`, which forks
+  `Huachao/vscode-restclient`. Neither is yours to open PRs against.
+- If the repo is a GitHub fork, `gh pr create` defaults to the fork parent as the base
+  repo, not `origin`. Never rely on the default.
 - Always create pull requests against `origin` only, passing
-  `--repo johnwebbcole/vscode-restclient` explicitly to `gh pr create`. Confirm the
-  returned PR URL starts with `github.com/johnwebbcole/` before treating it as done.
-- Never open, push to, or otherwise modify `Huachao/vscode-restclient` (or any other
-  upstream/original repo) unless the user explicitly asks to contribute upstream.
+  `--repo rachzucco/restclient-mcp` explicitly to `gh pr create`. Confirm the returned
+  PR URL starts with `github.com/rachzucco/restclient-mcp/` before treating it as done.
+- Never open, push to, or otherwise modify `johnwebbcole/vscode-restclient`,
+  `Huachao/vscode-restclient`, or any other upstream repo unless the user explicitly asks
+  to contribute upstream.
 
 ## Workflow: AI Instruction Sync
 
