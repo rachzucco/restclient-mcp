@@ -846,7 +846,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "adal-node": "^0.2.4",
-    "aws-amplify": "^6.22.1",
+    "aws-amplify": "^6.22.2",
     "aws4": "^1.13.2",
     "code-highlight-linenums": "^0.2.1",
     "combined-stream": "^1.0.8",
